@@ -465,10 +465,15 @@ range for review and curation; `git import` remains a compatibility alias.
 `git evidence` exports deterministic per-commit patches plus a manifest. The
 `next` forms are non-persisting previews that do not require a release record.
 
-For a real version, git-backed commands use the release's stored **pinned
-snapshot SHAs** unless `--base` or `--head` is supplied explicitly. Resolve
-`HEAD` once when attaching the range, then omit `--head` until an intentional
-refresh.
+For real versions, Git-backed commands use the release's stored pinned full Git
+object IDs unless `--base` or `--head` is supplied explicitly. Resolve `HEAD` once
+when attaching the range, then omit `--head` until an intentional refresh.
+Git commands detect the repository object format (`sha1` or `sha256`). Generated
+source refs contain the full object ID, 40 hexadecimal characters for SHA-1 and 64
+for SHA-256. Git JSON output includes `git_object_format`; machine consumers should
+use it instead of assuming 40-character IDs. Use `:root` as the first-release base.
+Abbreviated hexadecimal refs remain accepted for legacy and interoperability input,
+but are not emitted as canonical Git evidence.
 
 ## Commit audit sheet commands
 

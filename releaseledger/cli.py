@@ -90,6 +90,7 @@ from releaseledger.services.git_sources import (
     GIT_DEFAULT_INCLUDE_MERGES,
     GitSourceCandidate,
     collect_git_candidates,
+    detect_git_object_format,
     export_git_evidence,
     generate_git_scaffold_batch,
     is_root_base_ref,
@@ -1118,6 +1119,8 @@ def release_prepare_command(
         result_type="release_prepare",
         json_output=state.json_output,
         produce=produce,
+        workspace_root=_paths(ctx).workspace_root,
+        mutating=True,
     )
 
 
@@ -3475,10 +3478,12 @@ def _run_git_range(
     ) - len(candidates)
     skipped = max(skipped, 0)
 
-    base_ref_display = ":root" if is_root_base_ref(base_display) else base_display
+    base_ref_display = (
+        ":root" if is_root_base_ref(base_display, workspace_root) else base_display
+    )
     range_str = (
         f":root..{head_sha}"
-        if is_root_base_ref(base_spec)
+        if is_root_base_ref(base_spec, workspace_root)
         else f"{base_sha}..{head_sha}"
     )
     result: dict[str, object] = {
@@ -3493,6 +3498,7 @@ def _run_git_range(
         "merge_commits_skipped": skipped,
         "candidate_count": len(candidates),
         "include_merges": include_merges,
+        "git_object_format": detect_git_object_format(workspace_root),
         "candidates": [_candidate_payload(c, evidence=evidence) for c in candidates],
     }
     if drift is not None:
@@ -3675,6 +3681,7 @@ def git_import_command(
         "head_ref": head_display,
         "head_sha": head_sha,
         "snapshot_source": snapshot_source,
+        "git_object_format": str(batch["git_object_format"]),
         "entry_count": len(candidates),
         "status": status,
         "entries": batch["entries"],

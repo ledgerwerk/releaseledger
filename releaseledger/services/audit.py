@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import string
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -53,10 +53,12 @@ from releaseledger.storage.store import (
 )
 
 __all__ = [
+    "CommitAuditPreparation",
     "apply_commit_audit_annotations",
     "audit_row_evidence_complete",
     "create_commit_audit_sheet",
     "nonpublic_audit_source_refs",
+    "plan_commit_audit_preparation",
     "project_audit_entry_coverage",
     "refresh_commit_audit_sheet",
     "render_commit_audit_decisions_template",
@@ -284,6 +286,132 @@ def _validate_completed_rows(sheet: CommitAuditSheetRecord) -> list[dict[str, ob
     return issues
 
 
+@dataclass(frozen=True)
+class CommitAuditPreparation:
+    sheet: CommitAuditSheetRecord
+    result: dict[str, object]
+    event: str | None = None
+    event_data: dict[str, object] | None = None
+
+
+def plan_commit_audit_preparation(
+    *,
+    version: str,
+    base_ref: str,
+    head_ref: str,
+    summary: dict[str, object],
+    candidates: list[GitSourceCandidate],
+    existing: CommitAuditSheetRecord | None,
+    refresh: bool,
+) -> CommitAuditPreparation:
+    """Build the audit state and event without persisting either."""
+    if existing is None:
+        rows = tuple(_row_from_candidate(candidate) for candidate in candidates)
+        sheet = CommitAuditSheetRecord(
+            release_version=version,
+            versioning=initial_versioning(),
+            git_base_ref=base_ref,
+            git_base_sha=str(summary["base_sha"]),
+            git_head_ref=head_ref,
+            git_head_sha=str(summary["head_sha"]),
+            git_range=str(summary["range"]),
+            commit_count=_as_int(summary["commit_count"]),
+            rows=rows,
+        )
+        return CommitAuditPreparation(
+            sheet=sheet,
+            result={
+                "kind": "commit_audit_sheet_created",
+                "version": version,
+                "row_count": len(rows),
+                "git_base_ref": base_ref,
+                "git_head_ref": head_ref,
+                "git_range": str(summary["range"]),
+                "git_object_format": str(summary["git_object_format"]),
+                "revision": sheet.versioning.revision,
+            },
+            event="audit.created",
+            event_data={"row_count": len(rows)},
+        )
+
+    if not refresh:
+        return CommitAuditPreparation(
+            sheet=existing,
+            result={
+                "kind": "audit_reused",
+                "version": version,
+                "refreshed": False,
+            },
+        )
+
+    existing_by_sha = {row.sha: row for row in existing.rows}
+    candidate_shas = {candidate.sha for candidate in candidates}
+    removed = sorted(set(existing_by_sha) - candidate_shas)
+    if removed:
+        raise LaunchError(
+            f"Audit refresh for {version} would remove {len(removed)} row(s): "
+            + ", ".join(sha[:7] for sha in removed),
+            code=CODE_VALIDATION_ERROR,
+            exit_code=2,
+            remediation=[
+                "Pass --allow-remove to accept a rewritten range.",
+                "Or keep the existing snapshot and audit the new commits explicitly.",
+            ],
+        )
+    rows = tuple(
+        _refresh_row_from_existing(candidate, existing_by_sha.get(candidate.sha))
+        for candidate in candidates
+    )
+    candidate_sheet = CommitAuditSheetRecord(
+        release_version=version,
+        versioning=initial_versioning(),
+        git_base_ref=base_ref,
+        git_base_sha=str(summary["base_sha"]),
+        git_head_ref=head_ref,
+        git_head_sha=str(summary["head_sha"]),
+        git_range=str(summary["range"]),
+        commit_count=_as_int(summary["commit_count"]),
+        rows=rows,
+    )
+    sheet = _sheet_with_next_versioning(existing, candidate_sheet)
+    preserved_reviewed = sum(
+        1
+        for sha, row in existing_by_sha.items()
+        if sha in candidate_shas and row.inspected
+    )
+    new_rows = sum(
+        1 for candidate in candidates if candidate.sha not in existing_by_sha
+    )
+    written = sheet.versioning.revision != existing.versioning.revision
+    result: dict[str, object] = {
+        "kind": "commit_audit_refresh",
+        "version": version,
+        "written": written,
+        "row_count": len(rows),
+        "preserved_reviewed_rows": preserved_reviewed,
+        "new_rows": new_rows,
+        "removed_rows": len(removed),
+        "removed_shas": removed,
+        "revision": sheet.versioning.revision,
+        "git_base_ref": base_ref,
+        "git_head_ref": head_ref,
+        "git_range": str(summary["range"]),
+        "git_object_format": str(summary["git_object_format"]),
+    }
+    if not written:
+        return CommitAuditPreparation(sheet=sheet, result=result)
+    return CommitAuditPreparation(
+        sheet=sheet,
+        result=result,
+        event="audit.updated",
+        event_data={
+            "preserved_reviewed_rows": preserved_reviewed,
+            "new_rows": new_rows,
+            "removed_rows": len(removed),
+        },
+    )
+
+
 def create_commit_audit_sheet(
     workspace_root: Path,
     *,
@@ -357,6 +485,7 @@ def create_commit_audit_sheet(
         "git_base_ref": saved.git_base_ref,
         "git_head_ref": saved.git_head_ref,
         "git_range": saved.git_range,
+        "git_object_format": str(summary["git_object_format"]),
         "revision": saved.versioning.revision,
     }
 
@@ -700,6 +829,7 @@ def refresh_commit_audit_sheet(
         "git_base_ref": base_ref,
         "git_head_ref": head_ref,
         "git_range": str(summary["range"]),
+        "git_object_format": str(summary["git_object_format"]),
     }
     if updated.versioning.revision == existing.versioning.revision:
         return result
@@ -765,11 +895,13 @@ def render_commit_audit_decisions_template(
     *,
     version: str,
     pending_only: bool = False,
+    sheet: CommitAuditSheetRecord | None = None,
 ) -> dict[str, object]:
     """Return a mutable, round-trip-safe audit-decision worksheet."""
     workspace_root = workspace_root.expanduser().resolve()
     resolve_project_paths(workspace_root)
-    sheet = load_commit_audit_sheet(workspace_root, version)
+    if sheet is None:
+        sheet = load_commit_audit_sheet(workspace_root, version)
     if sheet is None:
         raise LaunchError(
             f"No commit audit sheet for {version}.",

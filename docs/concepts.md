@@ -3,8 +3,12 @@
 ## Git-first
 
 Releaseledger is git-first. Git tags and commit ranges define the shipped change
-set. The canonical evidence of what shipped is `git rev-list --reverse --topo-order <base>..<head>`
-— every commit reachable from the release target and absent from the previous release.
+set. The canonical evidence of what shipped is `git rev-list --reverse --topo-order <base>..<head>`.
+It includes every commit reachable from the release target and absent from the previous release.
+
+Git-backed workflows support SHA-1 and SHA-256 repositories. Full object IDs contain
+40 hexadecimal characters for SHA-1 and 64 for SHA-256. Use `:root` as the canonical
+base for a first release. Git machine output reports `git_object_format`.
 
 ## Agent Skill source and discovery
 
@@ -27,19 +31,21 @@ A source ref is a coverage identity. Two kinds are accepted:
 
 - **Global refs** (taskledger, GitHub, etc.): `tl:task-0006`, `github:pr-42`.
   Canonicalized by ledgercore.
-- **Git commit refs**: `git:<7-to-40 hex sha>`. The primary evidence type for
-  git-first workflows.
+- **Git commit refs**: `git:<hex-object-id>`. Full IDs contain 40 hexadecimal characters
+  for SHA-1 repositories or 64 for SHA-256 repositories. Abbreviated hexadecimal refs
+  remain accepted for legacy and interoperability input, while Git-derived canonical
+  refs use the full ID.
 
-A `git-range:*`, `git-tag:*`, or `git-branch:*` ref is a non-coverable
-range marker — useful as release metadata but never creating a missing-coverage row.
+A `git-range:*`, `git-tag:*`, or `git-branch:*` ref is a non-coverable range marker.
+It is useful as release metadata but never creates a missing-coverage row.
 
 ## Pinned release snapshot
 
-Git-backed releases store both symbolic refs and the resolved commit SHAs. The
-resolved SHAs are the immutable snapshot used by default for later git-backed
-commands (`git range`, `git scaffold`, `audit init`, `review`, `release check`,
-strict build coverage). This prevents a moving branch head from silently adding
-new commits to an in-progress release.
+Git-backed releases store both symbolic refs and resolved full Git object IDs. The
+resolved IDs are the immutable snapshot used by default for later Git-backed commands
+(`git range`, `git scaffold`, `audit init`, `review`, `release check`, and strict build
+coverage). This prevents a moving branch head from silently adding new commits to an
+in-progress release.
 
 Resolve `HEAD` once when attaching the range. A new commit belongs to the
 release only after an explicit refresh.

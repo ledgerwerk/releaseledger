@@ -24,6 +24,7 @@ from releaseledger.errors import LaunchError
         "git:ABCDEF0",
         "git:" + "a" * 7,
         "git:" + "f" * 40,
+        "git:" + "a" * 64,
     ],
 )
 def test_is_git_commit_ref_accepts_hex_shas(ref: str) -> None:
@@ -34,7 +35,7 @@ def test_is_git_commit_ref_accepts_hex_shas(ref: str) -> None:
     "ref",
     [
         "git:abc",  # too short (<7)
-        "git:" + "a" * 41,  # too long (>40)
+        "git:" + "a" * 65,  # too long (>64)
         "git:abcdefg",  # non-hex
         "git:HEAD",
         "git:main",
@@ -55,7 +56,8 @@ def test_is_git_commit_ref_rejects_non_sha(ref: str) -> None:
 def test_git_commit_ref_re_pattern_bounds() -> None:
     assert GIT_COMMIT_REF_RE.match("git:abcdef0") is not None
     assert GIT_COMMIT_REF_RE.match("git:abcdef") is None  # 6 hex
-    assert GIT_COMMIT_REF_RE.match("git:" + "a" * 41) is None
+    assert GIT_COMMIT_REF_RE.match("git:" + "a" * 64) is not None
+    assert GIT_COMMIT_REF_RE.match("git:" + "a" * 65) is None
 
 
 # --- is_git_symbolic_or_range_ref ------------------------------------------
@@ -81,6 +83,7 @@ def test_is_git_symbolic_or_range_ref_detects_markers(ref: str) -> None:
     [
         "git:abcdef0",
         "git:" + "a" * 40,
+        "git:" + "a" * 64,
         "tl:task-0006",
         "github:pr-42",
         "",
@@ -104,6 +107,7 @@ def test_is_git_symbolic_or_range_ref_rejects_commit_and_global_refs(
             "git:0123456789abcdef0123456789abcdef01234567",
             "git:0123456789abcdef0123456789abcdef01234567",
         ),
+        ("git:" + "A" * 64, "git:" + "a" * 64),
         ("  git:AbCdEf0123  ", "git:abcdef0123"),  # stripped + lowered
         ("tl:task-0006", "tl:task-0006"),  # global ref preserved
         ("github:pr-42", "github:pr-0042"),  # global ref canonicalized

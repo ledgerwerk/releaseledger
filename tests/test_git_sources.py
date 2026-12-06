@@ -19,11 +19,14 @@ from releaseledger.services.git_sources import (
     collect_contributor_history,
     collect_git_candidates,
     contributor_identity_key,
+    detect_git_object_format,
     is_git_worktree,
     is_root_base_ref,
     net_diff_paths,
     release_snapshot_drift_report,
+    repository_git_info,
     resolve_base_sha,
+    resolve_empty_tree_oid,
     resolve_git_ref,
 )
 
@@ -32,7 +35,7 @@ from releaseledger.services.git_sources import (
 # --------------------------------------------------------------------------
 
 
-def _git(repo: Path, *args: str) -> str:
+def _git(repo: Path, *args: str, input_text: str | None = None) -> str:
     env = {
         **os.environ,
         # Deterministic, reproducible commits with no per-user config.
@@ -47,6 +50,7 @@ def _git(repo: Path, *args: str) -> str:
         ["git", "-C", str(repo), *args],
         check=True,
         text=True,
+        input=input_text,
         capture_output=True,
         env=env,
     )
@@ -96,7 +100,7 @@ def _commit_as(
     return _git(repo, "rev-parse", "HEAD").strip()
 
 
-def _init_repo(tmp_path: Path) -> Path:
+def _init_repo(tmp_path: Path, *, object_format: str = "sha1") -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     env = {
@@ -104,12 +108,18 @@ def _init_repo(tmp_path: Path) -> Path:
         "GIT_CONFIG_NOSYSTEM": "1",
         "HOME": str(repo),
     }
-    subprocess.run(
-        ["git", "init", "-q", "-b", "main", str(repo)],
-        check=True,
-        text=True,
-        env=env,
-    )
+    args = ["git", "init", "-q", "-b", "main"]
+    if object_format != "sha1":
+        args.append(f"--object-format={object_format}")
+    args.append(str(repo))
+    try:
+        subprocess.run(args, check=True, text=True, capture_output=True, env=env)
+    except subprocess.CalledProcessError as exc:
+        if object_format == "sha256":
+            pytest.skip(
+                f"installed Git cannot create SHA-256 repositories: {exc.stderr}"
+            )
+        raise
     return repo
 
 
@@ -123,6 +133,50 @@ def test_is_git_worktree_true_for_repo(tmp_path: Path) -> None:
     assert is_git_worktree(repo) is True
 
 
+@pytest.mark.parametrize(
+    ("object_format", "oid_length"), [("sha1", 40), ("sha256", 64)]
+)
+def test_repository_git_info_matches_git_object_format(
+    tmp_path: Path, object_format: str, oid_length: int
+) -> None:
+    repo = _init_repo(tmp_path, object_format=object_format)
+    _commit(repo, "initial", content_name="README.md")
+    expected_empty_tree = _git(
+        repo, "hash-object", "-t", "tree", "--stdin", input_text=""
+    ).strip()
+    info = repository_git_info(repo)
+    assert detect_git_object_format(repo) == object_format
+    assert info.object_format == object_format
+    assert info.oid_length == oid_length
+    assert info.empty_tree_oid == expected_empty_tree
+    assert len(resolve_empty_tree_oid(repo)) == oid_length
+    assert is_root_base_ref(expected_empty_tree, repo)
+
+
+def test_sha256_root_base_uses_dynamic_empty_tree_oid(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, object_format="sha256")
+    first_commit = _commit(repo, "initial", content_name="README.md")
+    empty_tree_oid = resolve_empty_tree_oid(repo)
+
+    assert len(first_commit) == 64
+    assert len(empty_tree_oid) == 64
+    assert resolve_base_sha(repo, ":root") == empty_tree_oid
+    assert (
+        resolve_base_sha(repo, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+        == empty_tree_oid
+    )
+    assert resolve_base_sha(repo, empty_tree_oid) == empty_tree_oid
+
+    candidates = collect_git_candidates(repo, base_ref=":root", head_ref="HEAD")
+    summary = build_git_range_summary(repo, base_ref=":root", head_ref="HEAD")
+    assert [candidate.sha for candidate in candidates] == [first_commit]
+    assert summary["base_sha"] == empty_tree_oid
+    assert summary["range"] == f":root..{first_commit}"
+    assert summary["commit_count"] == 1
+    history = collect_contributor_history(repo, through_ref=":root")
+    assert history.through_sha == empty_tree_oid
+
+
 def test_is_git_worktree_false_for_plain_dir(tmp_path: Path) -> None:
     assert is_git_worktree(tmp_path) is False
 
@@ -132,10 +186,20 @@ def test_is_git_worktree_false_for_plain_dir(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_resolve_git_ref_returns_full_sha(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
-    sha = _commit(repo, "init", content_name="README.md")
-    assert resolve_git_ref(repo, "HEAD") == sha
+@pytest.mark.parametrize(
+    ("object_format", "oid_length"), [("sha1", 40), ("sha256", 64)]
+)
+def test_resolve_git_ref_returns_full_oid(
+    tmp_path: Path, object_format: str, oid_length: int
+) -> None:
+    repo = _init_repo(tmp_path, object_format=object_format)
+    oid = _commit(repo, "init", content_name="README.md")
+    assert len(oid) == oid_length
+    assert resolve_git_ref(repo, "HEAD") == oid
+    _git(repo, "tag", "v0.1.0")
+    _git(repo, "branch", "test-branch")
+    for ref in (oid, "main", "test-branch", "v0.1.0"):
+        assert resolve_git_ref(repo, ref) == oid
 
 
 def test_resolve_git_ref_rejects_unresolvable(tmp_path: Path) -> None:

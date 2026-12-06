@@ -1,0 +1,55 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.5.0
+git_base_ref: 5fa733fb24b115a5c566df0a619928ba10edf2d4
+git_base_sha: 5fa733fb24b115a5c566df0a619928ba10edf2d4
+git_head_ref: 5fd1bec1eaa1656c08b928050649785a628e8eb8
+git_head_sha: 5fd1bec1eaa1656c08b928050649785a628e8eb8
+git_object_format: sha1
+include_merges: nontrivial
+entries:
+  - kind: added
+    summary: ""
+    status: draft
+    source_refs:
+      - git:5e107b15e7df9f27c960d0ee2d50029faa6497ad
+    paths:
+      - releaseledger/services/audit.py
+      - releaseledger/services/changelog_build.py
+      - releaseledger/services/releases.py
+      - releaseledger/services/review.py
+      - tests/test_changelog_full_build.py
+      - tests/test_commit_audit.py
+      - tests/test_release_reconcile.py
+    sources:
+      - git:5e107b15e7df9f27c960d0ee2d50029faa6497ad
+    prs: []
+    issues: []
+    contributors:
+      - "@holgern"
+  - kind: docs
+    summary: ""
+    status: draft
+    source_refs:
+      - git:5fd1bec1eaa1656c08b928050649785a628e8eb8
+    paths:
+      - .ledger/releaseledger/data/ledgers/main/events/events.jsonl
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/audit/commit-audit.yaml
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/entries/entry-0001.md
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/entries/entry-0002.md
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/release.md
+      - .ledger/releaseledger/work/v0.4.12/audit-decisions.yaml
+      - .ledger/releaseledger/work/v0.4.12/audit.yaml
+      - .ledger/releaseledger/work/v0.4.12/entries.yaml
+      - .ledger/releaseledger/work/v0.4.12/evidence/5e107b1.patch
+      - .ledger/releaseledger/work/v0.4.12/evidence/manifest.json
+      - .ledger/releaseledger/work/v0.4.12/range.json
+      - docs/changelog.md
+    sources:
+      - git:5fd1bec1eaa1656c08b928050649785a628e8eb8
+    prs: []
+    issues: []
+    contributors:
+      - "@holgern"

@@ -60,7 +60,12 @@ ENTRY_FRONT_MATTER_KEY_ORDER = (
 
 @dataclass(slots=True, frozen=True)
 class ReleaseEntryRecord:
-    """A single changelog entry attached to a release."""
+    """A changelog entry whose source_refs identify covered changes.
+
+    Git-derived refs use the full repository object ID, with 40 hexadecimal digits
+    for SHA-1 and 64 for SHA-256. Abbreviated hexadecimal refs remain accepted for
+    legacy and interoperability input.
+    """
 
     entry_id: str
     release_version: str

@@ -1,6 +1,6 @@
 ---
 title: "Architecture Documentation"
-version: 3
+version: 4
 generator: "archledger 0.4.0"
 arc42_template_version: "9.0-EN"
 ---
@@ -291,11 +291,16 @@ Event types: `release.created`, `release.tagged`, `release.finalized`,
 
 Single routing point for source-ref validation. Accepts:
 
-- `git:<7-40 hex>` commit refs (first-class, coverable)
+- `git:<hex-object-id>` commit refs (first-class, coverable)
 - Ledgercore global refs: `tl:task-0006`, `github:pr-0042`
 
-Rejects: `git:HEAD`, `git:main`, `git-range:*`, `git-tag:*`, `git-branch:*`
-(these are range markers, not coverable identities).
+Rejects: `git:HEAD`, `git:main`, `git-range:*`, `git-tag:*`, and `git-branch:*`.
+These are range markers, not coverable identities. Git-derived refs use the
+repository's full object ID: 40 hexadecimal characters for SHA-1 repositories or
+64 for SHA-256. Abbreviated hexadecimal refs remain accepted for legacy and
+interoperability input, but are not emitted as canonical evidence. Existing
+schemas and `*_sha` fields remain unchanged, so valid 0.4.x SHA-1 records need no
+data rewrite.
 
 ### Controlled Vocabularies (`domain/states.py`)
 
@@ -354,9 +359,12 @@ Orchestrates entry lifecycle:
 
 ### Git Sources (`services/git_sources.py`)
 
-Git-first evidence source. Uses `git rev-list --reverse --topo-order <base>..<head>`
-to collect commits. Each commit becomes a `GitSourceCandidate` with `git:<sha>`
-as the source ref. Merge policies: `never`, `always`, `nontrivial`.
+Git-first evidence source. Detects the repository object format and uses
+`git rev-list --reverse --topo-order <base>..<head>` to collect commits. Each
+candidate carries a full `git:<object-id>` source ref, with 40 hex for SHA-1 and
+64 for SHA-256. It derives the empty-tree ID from Git for first-release `:root`
+ranges. Git machine output includes `git_object_format`. Merge policies: `never`,
+`always`, `nontrivial`.
 
 ### Changelog Build (`services/changelog_build.py`)
 
@@ -592,14 +600,18 @@ This prevents lost-update conflicts in concurrent-edit scenarios.
 
 Source references are classified into two families:
 
-| Family               | Examples                         | Coverable | Use as source_refs |
-| -------------------- | -------------------------------- | --------- | ------------------ |
-| **Git commit**       | `git:a1b2c3d` (7-40 hex)         | ✅ Yes    | ✅ Yes             |
-| **Global ref**       | `tl:task-0006`, `github:pr-0042` | ✅ Yes    | ✅ Yes             |
-| **Git range marker** | `git-range:v0.1.0..HEAD`         | ❌ No     | ❌ No              |
-| **Git symbolic**     | `git:HEAD`, `git:main`           | ❌ No     | ❌ No              |
+| Family               | Examples                                                                           | Coverable | Use as source_refs |
+| -------------------- | ---------------------------------------------------------------------------------- | --------- | ------------------ |
+| **Git commit**       | `git:<hex-object-id>` (40 hex SHA-1 or 64 hex SHA-256; abbreviated input accepted) | ✅ Yes    | ✅ Yes             |
+| **Global ref**       | `tl:task-0006`, `github:pr-0042`                                                   | ✅ Yes    | ✅ Yes             |
+| **Git range marker** | `git-range:v0.1.0..HEAD`                                                           | ❌ No     | ❌ No              |
+| **Git symbolic**     | `git:HEAD`, `git:main`                                                             | ❌ No     | ❌ No              |
 
 Range markers are valid only as `boundary_ref` metadata on releases.
+Git-derived source refs use full lowercase object IDs from the repository's active
+format. Abbreviated refs remain accepted for compatibility, but machine consumers
+should read `git_object_format` rather than assume 40-character IDs. Existing
+0.4.x SHA-1 records and schema versions need no rewrite.
 
 ## 4. Entry Kind Vocabulary
 
@@ -820,7 +832,7 @@ become changelog prose.
 
 ## Ledgercore 0.6 owns Releaseledger migration state
 
-**Document version:** 3
+**Document version:** 4
 
 ## Context
 

@@ -74,6 +74,11 @@ Run `releaseledger doctor --check` after installing or updating a skill. Diagnos
 Releaseledger is git-first. The recommended workflow uses git commit ranges
 as the canonical evidence of shipped changes.
 
+The workflow supports SHA-1 and SHA-256 repositories. For a first release, set
+`--git-base :root`. Git-derived evidence uses full object IDs, and JSON output
+includes `git_object_format` so consumers can distinguish 40-hex SHA-1 IDs
+from 64-hex SHA-256 IDs.
+
 ## Prepare a release and pin the git snapshot
 
 ```bash

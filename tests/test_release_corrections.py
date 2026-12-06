@@ -139,6 +139,31 @@ class TestReleaseRecordFields:
         with pytest.raises(LaunchError):
             release_from_dict(bad)
 
+    def test_release_record_accepts_and_normalizes_sha256_oids(self) -> None:
+        from releaseledger.domain.release import ReleaseRecord, release_from_dict
+
+        record = ReleaseRecord(
+            version="v0.5.0",
+            git_base_sha="A" * 64,
+            git_head_sha="B" * 64,
+        )
+        rebuilt = release_from_dict(record.to_dict())
+        assert rebuilt.git_base_sha == "a" * 64
+        assert rebuilt.git_head_sha == "b" * 64
+
+    def test_release_record_rejects_invalid_or_mixed_oid_lengths(self) -> None:
+        from releaseledger.domain.release import ReleaseRecord, release_from_dict
+
+        invalid = ReleaseRecord(version="v0.5.0", git_head_sha="a" * 41).to_dict()
+        with pytest.raises(LaunchError, match="Git object ID"):
+            release_from_dict(invalid)
+
+        mixed = ReleaseRecord(
+            version="v0.5.0", git_base_sha="a" * 40, git_head_sha="b" * 64
+        ).to_dict()
+        with pytest.raises(LaunchError, match="same Git object format"):
+            release_from_dict(mixed)
+
 
 # ---------------------------------------------------------------------------
 # release update --clear-* flags

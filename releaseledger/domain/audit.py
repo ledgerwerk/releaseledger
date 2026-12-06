@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from releaseledger.domain.git_oid import is_full_git_oid, normalize_full_git_oid
 from releaseledger.domain.source_ref import is_git_commit_ref
 from releaseledger.domain.versioning import (
     RecordVersioning,
@@ -57,8 +58,6 @@ AUDIT_PUBLIC_IMPACTS = (
     "none",
     "unknown",
 )
-
-_FULL_SHA_RE_TEXT = r"^[0-9a-fA-F]{40}$"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,23 +102,8 @@ class CommitAuditSheetRecord:
 
 
 def validate_sha(value: str) -> str:
-    """Validate and canonicalize a full 40-character git SHA."""
-    import re
-
-    if not isinstance(value, str):
-        raise LaunchError(
-            "Commit SHA must be a string.",
-            code=CODE_VALIDATION_ERROR,
-            exit_code=2,
-        )
-    trimmed = value.strip()
-    if not re.fullmatch(_FULL_SHA_RE_TEXT, trimmed):
-        raise LaunchError(
-            f"Invalid commit SHA {value!r}: expected a 40-character hex SHA.",
-            code=CODE_VALIDATION_ERROR,
-            exit_code=2,
-        )
-    return trimmed.lower()
+    """Validate and canonicalize a full SHA-1 or SHA-256 Git object ID."""
+    return normalize_full_git_oid(value)
 
 
 def normalize_audit_decision(value: str) -> str:
@@ -174,6 +158,19 @@ def _require_optional_str(value: object, field_name: str) -> str | None:
     if value is None:
         return None
     return _require_str(value, field_name)
+
+
+def _normalize_optional_git_oid(value: str | None, field_name: str) -> str | None:
+    if value is None:
+        return None
+    try:
+        return normalize_full_git_oid(value)
+    except LaunchError as exc:
+        raise LaunchError(
+            f"Audit field {field_name!r} must be a full Git object ID: {exc.message}",
+            code=CODE_VALIDATION_ERROR,
+            exit_code=2,
+        ) from exc
 
 
 def _require_int(value: object, field_name: str) -> int:
@@ -318,9 +315,19 @@ def audit_sheet_from_dict(data: dict[str, object]) -> CommitAuditSheetRecord:
         )
     versioning = versioning_from_dict(data.get("versioning"))
     git_base_ref = _require_optional_str(data.get("git_base_ref"), "git_base_ref")
-    git_base_sha = _require_optional_str(data.get("git_base_sha"), "git_base_sha")
+    git_base_sha = _normalize_optional_git_oid(
+        _require_optional_str(data.get("git_base_sha"), "git_base_sha"), "git_base_sha"
+    )
     git_head_ref = _require_optional_str(data.get("git_head_ref"), "git_head_ref")
-    git_head_sha = _require_optional_str(data.get("git_head_sha"), "git_head_sha")
+    git_head_sha = _normalize_optional_git_oid(
+        _require_optional_str(data.get("git_head_sha"), "git_head_sha"), "git_head_sha"
+    )
+    if git_base_sha and git_head_sha and len(git_base_sha) != len(git_head_sha):
+        raise LaunchError(
+            "Audit git_base_sha and git_head_sha must use the same Git object format.",
+            code=CODE_VALIDATION_ERROR,
+            exit_code=2,
+        )
     git_range = _require_optional_str(data.get("git_range"), "git_range")
     commit_count = _require_int(data.get("commit_count", 0), "commit_count")
     raw_rows = data.get("rows", [])
@@ -331,6 +338,12 @@ def audit_sheet_from_dict(data: dict[str, object]) -> CommitAuditSheetRecord:
             exit_code=2,
         )
     rows = [_row_from_dict(item) for item in raw_rows]
+    if git_head_sha and any(len(row.sha) != len(git_head_sha) for row in rows):
+        raise LaunchError(
+            "Audit row Git object IDs must use the same format as git_head_sha.",
+            code=CODE_VALIDATION_ERROR,
+            exit_code=2,
+        )
     seen: set[str] = set()
     for row in rows:
         if row.sha in seen:
@@ -402,10 +415,9 @@ def _row_to_dict(row: CommitAuditRow) -> dict[str, object]:
 
 
 def is_git_commit_sha(value: str) -> bool:
-    """Return True when ``value`` is a full 40-char hex SHA (not a ref)."""
-    import re
+    """Return True when ``value`` is a full 40- or 64-hex Git object ID."""
 
-    return isinstance(value, str) and bool(re.fullmatch(_FULL_SHA_RE_TEXT, value))
+    return is_full_git_oid(value)
 
 
 # Re-export for service-layer callers that prefer this spelling.

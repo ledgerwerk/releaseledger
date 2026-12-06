@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from releaseledger.domain.git_oid import normalize_full_git_oid
 from releaseledger.domain.source_ref import normalize_source_ref
 from releaseledger.domain.states import (
     RELEASE_STATUSES,
@@ -138,6 +139,20 @@ def _require_optional_str(value: object, field_name: str) -> str | None:
     if value is None:
         return None
     return _require_str(value, field_name)
+
+
+def _require_optional_git_oid(value: object, field_name: str) -> str | None:
+    raw = _require_optional_str(value, field_name)
+    if raw is None:
+        return None
+    try:
+        return normalize_full_git_oid(raw)
+    except LaunchError as exc:
+        raise LaunchError(
+            f"Invalid release {field_name}: {exc.message}",
+            code=CODE_VALIDATION_ERROR,
+            exit_code=2,
+        ) from exc
 
 
 def _require_int(value: object, field_name: str) -> int:
@@ -307,6 +322,14 @@ def release_from_dict(data: dict[str, object]) -> ReleaseRecord:
             code=CODE_VALIDATION_ERROR,
             exit_code=2,
         )
+    git_base_sha = _require_optional_git_oid(data.get("git_base_sha"), "git_base_sha")
+    git_head_sha = _require_optional_git_oid(data.get("git_head_sha"), "git_head_sha")
+    if git_base_sha and git_head_sha and len(git_base_sha) != len(git_head_sha):
+        raise LaunchError(
+            "Release git_base_sha and git_head_sha must use the same Git object format.",
+            code=CODE_VALIDATION_ERROR,
+            exit_code=2,
+        )
     return ReleaseRecord(
         version=version,
         status=status,
@@ -333,9 +356,9 @@ def release_from_dict(data: dict[str, object]) -> ReleaseRecord:
         entry_count=_require_int(data.get("entry_count", 0), "entry_count"),
         artifact_count=_require_int(data.get("artifact_count", 0), "artifact_count"),
         git_base_ref=_require_optional_str(data.get("git_base_ref"), "git_base_ref"),
-        git_base_sha=_require_optional_str(data.get("git_base_sha"), "git_base_sha"),
+        git_base_sha=git_base_sha,
         git_head_ref=_require_optional_str(data.get("git_head_ref"), "git_head_ref"),
-        git_head_sha=_require_optional_str(data.get("git_head_sha"), "git_head_sha"),
+        git_head_sha=git_head_sha,
         git_range=_require_optional_str(data.get("git_range"), "git_range"),
         git_commit_count=_require_optional_int(
             data.get("git_commit_count"), "git_commit_count"

@@ -38,6 +38,12 @@ Taskledger, issue trackers, and PR descriptions are optional provenance context.
 Release notes are generated from the commits reachable from the release target
 and absent from the previous release target:
 
+Git-backed workflows support SHA-1 and SHA-256 repositories. Full commit object IDs
+contain 40 hexadecimal characters in SHA-1 repositories and 64 in SHA-256
+repositories. Git machine output reports `git_object_format`, so consumers should
+not assume IDs are always 40 characters. Existing valid 0.4.x SHA-1 state loads
+without a schema migration. Use `:root` as the canonical base for a first release.
+
 ## Git tag ownership
 
 Git tags remain evidence of shipped releases. Projects that publish releases through GitHub or another external system can set this Releaseledger policy in `.ledger/releaseledger/config.toml`:

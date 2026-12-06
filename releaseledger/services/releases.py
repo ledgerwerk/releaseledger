@@ -9,16 +9,22 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
+import shutil
 import subprocess
-from dataclasses import replace
+import tempfile
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 import ledgercore
 import yaml
 
-from releaseledger.domain.audit import CommitAuditSheetRecord
+from releaseledger.domain.audit import (
+    CommitAuditSheetRecord,
+    audit_sheet_to_dict,
+)
 from releaseledger.domain.event import (
     EVENT_RELEASE_CANCELED,
     EVENT_RELEASE_CHAIN_REPAIRED,
@@ -45,10 +51,11 @@ from releaseledger.errors import (
     LaunchError,
 )
 from releaseledger.services.audit import (
+    CommitAuditPreparation,
     create_commit_audit_sheet,
+    plan_commit_audit_preparation,
     refresh_commit_audit_sheet,
     render_commit_audit_decisions_template,
-    render_commit_audit_sheet,
 )
 from releaseledger.services.changelog_build import (
     find_release_section,
@@ -58,7 +65,10 @@ from releaseledger.services.changelog_build import (
 from releaseledger.services.events import append_event
 from releaseledger.services.git_sources import (
     GIT_DEFAULT_HEAD,
+    GIT_DEFAULT_INCLUDE_MERGES,
+    ReleaseSnapshot,
     build_git_range_summary,
+    collect_git_candidates,
     export_git_evidence,
     generate_git_scaffold_batch,
     is_root_base_ref,
@@ -69,6 +79,7 @@ from releaseledger.services.git_sources import (
 )
 from releaseledger.storage.paths import resolve_project_paths
 from releaseledger.storage.store import (
+    commit_audit_path,
     list_releases,
     load_commit_audit_sheet,
     load_entries,
@@ -408,7 +419,9 @@ def _resolve_git_range(
     summary = build_git_range_summary(
         workspace_root, base_ref=str(base), head_ref=str(head)
     )
-    base_ref_display = ":root" if is_root_base_ref(str(base)) else str(base)
+    base_ref_display = (
+        ":root" if is_root_base_ref(str(base), workspace_root) else str(base)
+    )
     return {
         "git_base_ref": base_ref_display,
         "git_base_sha": base_sha,
@@ -1244,6 +1257,547 @@ def refresh_release(
     }
 
 
+@dataclass(frozen=True)
+class ReleasePreparationPlan:
+    version: str
+    existing_release: ReleaseRecord | None
+    candidate_release: ReleaseRecord
+    previous_version: str | None
+    released_at: str | None
+    git_base_ref: str | None
+    git_head_ref: str | None
+    snapshot: ReleaseSnapshot
+    range_summary: dict[str, object]
+    audit: CommitAuditPreparation
+    scaffold: dict[str, object]
+    decisions: dict[str, object]
+    output_dir: Path
+    refresh: bool
+
+
+def _with_git_metadata(
+    release: ReleaseRecord, values: dict[str, object]
+) -> ReleaseRecord:
+    return replace(
+        release,
+        git_base_ref=cast(str | None, values["git_base_ref"]),
+        git_base_sha=cast(str | None, values["git_base_sha"]),
+        git_head_ref=cast(str | None, values["git_head_ref"]),
+        git_head_sha=cast(str | None, values["git_head_sha"]),
+        git_range=cast(str | None, values["git_range"]),
+        git_commit_count=cast(int | None, values["git_commit_count"]),
+    )
+
+
+def _plan_release_preparation(
+    workspace_root: Path,
+    *,
+    version: str,
+    previous_version: str | None,
+    released_at: str | None,
+    git_base_ref: str | None,
+    git_head_ref: str | None,
+    output_dir: Path,
+    refresh: bool,
+) -> ReleasePreparationPlan:
+    version = validate_release_version(version)
+    if released_at is not None:
+        _validate_date(released_at, "--released-at")
+    paths = resolve_project_paths(workspace_root)
+    output_dir = Path(output_dir)
+    if not output_dir.is_absolute():
+        output_dir = workspace_root / output_dir
+    if output_dir.name == "work" and output_dir.parent.name == "releaseledger":
+        output_dir = output_dir / version
+    output_dir = output_dir.resolve()
+    if (
+        output_dir == workspace_root
+        or output_dir in workspace_root.parents
+        or output_dir == paths.project_root
+        or output_dir in paths.project_root.parents
+    ):
+        raise LaunchError(
+            f"Preparation workspace overlaps the project root: {output_dir}.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        )
+    protected_paths = (
+        paths.ledger_dir,
+        paths.releases_dir,
+        paths.events_dir,
+        paths.indexes_dir,
+        release_markdown_path(paths, version).parent,
+    )
+    if any(
+        output_dir == protected
+        or protected in output_dir.parents
+        or output_dir in protected.parents
+        for protected in protected_paths
+    ):
+        raise LaunchError(
+            f"Preparation workspace overlaps release storage: {output_dir}.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        )
+    if output_dir.exists() and not output_dir.is_dir():
+        raise LaunchError(
+            f"Preparation workspace is not a directory: {output_dir}.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        )
+    if output_dir.is_dir() and any(output_dir.iterdir()) and not refresh:
+        raise LaunchError(
+            f"Preparation workspace is not empty: {output_dir}. Pass --refresh to overwrite it.",
+            code=CODE_CONFLICT,
+            exit_code=2,
+            remediation=["Review or remove the workspace, or rerun with --refresh."],
+        )
+
+    try:
+        existing_release = load_release(workspace_root, version)
+    except LaunchError as exc:
+        if exc.code != CODE_NOT_FOUND:
+            raise
+        existing_release = None
+
+    if existing_release is None:
+        candidate_previous = previous_version
+        if candidate_previous is None:
+            candidate_previous, _warnings = _infer_previous_version(
+                workspace_root, candidate_version=version
+            )
+        else:
+            candidate_previous = _canonicalize_previous_selector(
+                workspace_root, candidate_previous
+            )
+        candidate_release = ReleaseRecord(
+            version=version,
+            status="planned",
+            previous_version=candidate_previous,
+        )
+    else:
+        candidate_release = existing_release
+        if previous_version is not None:
+            candidate_release = replace(
+                candidate_release,
+                previous_version=_canonicalize_previous_selector(
+                    workspace_root, previous_version
+                ),
+            )
+
+    if git_base_ref is not None or git_head_ref is not None:
+        git_values = _resolve_git_range(
+            workspace_root,
+            existing=candidate_release,
+            git_base_ref=git_base_ref,
+            git_head_ref=git_head_ref,
+            clear_git_range=False,
+        )
+        candidate_release = _with_git_metadata(candidate_release, git_values)
+
+    snapshot = resolve_release_snapshot(workspace_root, candidate_release)
+    range_summary = build_git_range_summary(
+        workspace_root,
+        base_ref=snapshot.base_spec,
+        head_ref=snapshot.head_spec,
+    )
+    existing_audit = load_commit_audit_sheet(workspace_root, version)
+    audit_candidates = (
+        collect_git_candidates(
+            workspace_root,
+            base_ref=snapshot.base_spec,
+            head_ref=snapshot.head_spec,
+            include_merges=GIT_DEFAULT_INCLUDE_MERGES,
+        )
+        if existing_audit is None or refresh
+        else []
+    )
+    audit = plan_commit_audit_preparation(
+        version=version,
+        base_ref=snapshot.base_ref,
+        head_ref=snapshot.head_ref,
+        summary=range_summary,
+        candidates=audit_candidates,
+        existing=existing_audit,
+        refresh=refresh,
+    )
+    scaffold = generate_git_scaffold_batch(
+        workspace_root,
+        release_version=version,
+        base_ref=snapshot.base_spec,
+        head_ref=snapshot.head_spec,
+    )
+    decisions = render_commit_audit_decisions_template(
+        workspace_root,
+        version=version,
+        sheet=audit.sheet,
+    )
+    return ReleasePreparationPlan(
+        version=version,
+        existing_release=existing_release,
+        candidate_release=candidate_release,
+        previous_version=previous_version,
+        released_at=released_at,
+        git_base_ref=git_base_ref,
+        git_head_ref=git_head_ref,
+        snapshot=snapshot,
+        range_summary=range_summary,
+        audit=audit,
+        scaffold=scaffold,
+        decisions=decisions,
+        output_dir=output_dir,
+        refresh=refresh,
+    )
+
+
+@dataclass(frozen=True)
+class _PreparationStateSnapshot:
+    files: dict[Path, bytes | None]
+    release_bundle_existed: bool
+    audit_dir_existed: bool
+
+
+def _capture_preparation_state(
+    workspace_root: Path, version: str
+) -> _PreparationStateSnapshot:
+    paths = resolve_project_paths(workspace_root)
+    release_file = release_markdown_path(paths, version)
+    audit_file = commit_audit_path(paths, version)
+    targets = (
+        release_file,
+        audit_file,
+        paths.events_path,
+        paths.releases_index_path,
+        paths.entries_index_path,
+    )
+    return _PreparationStateSnapshot(
+        files={path: path.read_bytes() if path.is_file() else None for path in targets},
+        release_bundle_existed=release_file.parent.exists(),
+        audit_dir_existed=audit_file.parent.exists(),
+    )
+
+
+def _restore_preparation_state(
+    snapshot: _PreparationStateSnapshot,
+    *,
+    workspace_root: Path,
+    version: str,
+) -> None:
+    paths = resolve_project_paths(workspace_root)
+    release_file = release_markdown_path(paths, version)
+    audit_file = commit_audit_path(paths, version)
+    if not snapshot.release_bundle_existed:
+        shutil.rmtree(release_file.parent, ignore_errors=True)
+    for path, content in snapshot.files.items():
+        if content is None:
+            if path.is_file():
+                path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    if not snapshot.audit_dir_existed and audit_file.parent.is_dir():
+        try:
+            audit_file.parent.rmdir()
+        except OSError:
+            pass
+
+
+def _stage_release_preparation(
+    workspace_root: Path, plan: ReleasePreparationPlan, stage_dir: Path
+) -> None:
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    if plan.refresh and plan.output_dir.is_dir():
+        shutil.copytree(plan.output_dir, stage_dir, dirs_exist_ok=True)
+    audit_yaml = yaml.safe_dump(
+        audit_sheet_to_dict(plan.audit.sheet),
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+    )
+    decisions_yaml = yaml.safe_dump(
+        plan.decisions, sort_keys=False, default_flow_style=False
+    )
+    scaffold_yaml = yaml.safe_dump(
+        plan.scaffold, sort_keys=False, default_flow_style=False
+    )
+    ledgercore.atomic_write_text(
+        stage_dir / "range.json",
+        json.dumps(plan.range_summary, indent=2, sort_keys=True) + "\n",
+    )
+    ledgercore.atomic_write_text(stage_dir / "audit.yaml", audit_yaml)
+    ledgercore.atomic_write_text(stage_dir / "audit-decisions.yaml", decisions_yaml)
+    ledgercore.atomic_write_text(stage_dir / "entries.yaml", scaffold_yaml)
+    project_config = resolve_project_paths(workspace_root).project.config
+    export_git_evidence(
+        workspace_root,
+        release_version=plan.version,
+        base_ref=plan.snapshot.base_spec,
+        head_ref=plan.snapshot.head_spec,
+        include_merges=project_config.git_include_merges,
+        output_dir=stage_dir / "evidence",
+    )
+
+
+def _install_preparation_output(stage_dir: Path, output_dir: Path) -> Path | None:
+    backup: Path | None = None
+    if output_dir.exists():
+        backup = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output_dir.name}.backup-", dir=output_dir.parent
+            )
+        )
+        backup.rmdir()
+        os.replace(output_dir, backup)
+    try:
+        os.replace(stage_dir, output_dir)
+    except OSError:
+        if backup is not None:
+            os.replace(backup, output_dir)
+        raise
+    return backup
+
+
+def _restore_preparation_output(output_dir: Path, backup: Path | None) -> None:
+    if output_dir.is_dir():
+        shutil.rmtree(output_dir)
+    elif output_dir.exists():
+        output_dir.unlink()
+    if backup is not None and backup.exists():
+        os.replace(backup, output_dir)
+
+
+def _apply_release_preparation(
+    workspace_root: Path,
+    plan: ReleasePreparationPlan,
+    stage_dir: Path,
+) -> dict[str, object]:
+    output_dir = plan.output_dir
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    state_snapshot = _capture_preparation_state(workspace_root, plan.version)
+    output_installed = False
+    backup: Path | None = None
+    try:
+        if plan.existing_release is None:
+            create_release(
+                workspace_root,
+                version=plan.version,
+                status="planned",
+                previous_version=plan.previous_version,
+            )
+        elif plan.previous_version is not None:
+            update_release(
+                workspace_root,
+                version=plan.version,
+                previous_version=plan.previous_version,
+            )
+        if plan.git_base_ref is not None or plan.git_head_ref is not None:
+            update_release(
+                workspace_root,
+                version=plan.version,
+                git_base_ref=(
+                    plan.git_base_ref if plan.git_base_ref is not None else UNSET
+                ),
+                git_head_ref=(
+                    plan.git_head_ref if plan.git_head_ref is not None else UNSET
+                ),
+            )
+        if plan.audit.event is not None:
+            saved_audit = save_commit_audit_sheet(
+                workspace_root,
+                plan.audit.sheet,
+                overwrite=plan.audit.event != "audit.created",
+            )
+            append_event(
+                workspace_root,
+                event=plan.audit.event,
+                release_version=plan.version,
+                record_revisions={
+                    "commit_audit_sheet": saved_audit.versioning.revision
+                },
+                data=plan.audit.event_data,
+            )
+        backup = _install_preparation_output(stage_dir, output_dir)
+        output_installed = True
+        project = resolve_project_paths(workspace_root).project
+        changelog_target = str(project.config.changelog_output)
+        evidence_dir = output_dir / "evidence"
+        decisions_path = output_dir / "audit-decisions.yaml"
+        scaffold_path = output_dir / "entries.yaml"
+        next_actions: list[dict[str, object]] = [
+            {
+                "code": "inspect_audit_evidence",
+                "command": f"ls {evidence_dir}",
+                "mutates": False,
+            },
+            {
+                "code": "audit_apply_dry_run",
+                "command": (
+                    f"releaseledger audit apply {plan.version} --file {decisions_path} --dry-run"
+                ),
+                "mutates": False,
+            },
+            {
+                "code": "audit_apply",
+                "command": f"releaseledger audit apply {plan.version} --file {decisions_path}",
+                "mutates": True,
+                "requires_confirmation": True,
+            },
+            {
+                "code": "audit_validate_evidence",
+                "command": f"releaseledger audit validate {plan.version} --phase evidence --strict",
+                "mutates": False,
+            },
+            {
+                "code": "edit_entries_from_reviewed_behavior",
+                "command": f"edit {scaffold_path}",
+                "mutates": True,
+                "manual_action_required": True,
+                "reason": "Write summaries from reviewed behavior, not commit subjects.",
+            },
+            {
+                "code": "entry_apply_dry_run",
+                "command": (
+                    f"releaseledger entry apply {plan.version} --file {scaffold_path} "
+                    "--dry-run --strict --guard-commit-subjects"
+                ),
+                "mutates": False,
+            },
+            {
+                "code": "entry_apply",
+                "command": (
+                    f"releaseledger entry apply {plan.version} --file {scaffold_path} "
+                    "--strict --guard-commit-subjects --sync-audit"
+                ),
+                "mutates": True,
+                "requires_confirmation": True,
+            },
+            {
+                "code": "audit_validate_complete",
+                "command": f"releaseledger audit validate {plan.version} --phase complete --strict",
+                "mutates": False,
+            },
+        ]
+        if plan.released_at:
+            next_actions.extend(
+                [
+                    {
+                        "code": "release_check_finalize",
+                        "command": (
+                            f"releaseledger release check {plan.version} --phase finalize "
+                            f"--released-at {plan.released_at} --strict --target-file "
+                            f"{changelog_target}"
+                        ),
+                        "mutates": False,
+                    },
+                    {
+                        "code": "release_finalize",
+                        "command": (
+                            f"releaseledger release finalize {plan.version} "
+                            f"--released-at {plan.released_at}"
+                        ),
+                        "mutates": True,
+                        "requires_confirmation": True,
+                    },
+                    {
+                        "code": "changelog_build_released",
+                        "command": (
+                            f"releaseledger changelog build {plan.version} --strict "
+                            f"--output {changelog_target}"
+                        ),
+                        "mutates": True,
+                        "requires_confirmation": True,
+                    },
+                ]
+            )
+            if project.config.git_tag_creation == "external":
+                next_actions.append(
+                    {
+                        "code": "await_external_git_tag",
+                        "instruction": (
+                            "Publish/create the release in the external release system "
+                            f"so it creates Git tag v{plan.version.lstrip('v')}. "
+                            "Do not create the tag locally."
+                        ),
+                        "manual_action_required": True,
+                        "mutates": True,
+                        "requires_confirmation": False,
+                        "suggested_tag": f"v{plan.version.lstrip('v')}",
+                        "reason": (
+                            "git.tag_creation=external assigns Git tag creation to the "
+                            "external publication workflow."
+                        ),
+                    }
+                )
+            next_actions.append(
+                {
+                    "code": "release_check_published",
+                    "command": (
+                        f"releaseledger release check {plan.version} --phase published "
+                        f"--strict --target-file {changelog_target}"
+                    ),
+                    "mutates": False,
+                }
+            )
+        else:
+            next_actions.extend(
+                [
+                    {
+                        "code": "release_check_current",
+                        "command": (
+                            f"releaseledger release check {plan.version} --phase current --strict "
+                            f"--target-file {changelog_target}"
+                        ),
+                        "mutates": False,
+                    },
+                    {
+                        "code": "changelog_build_unreleased_dry_run",
+                        "command": (
+                            f"releaseledger changelog build {plan.version} --dry-run --strict "
+                            f"--unreleased --output {changelog_target}"
+                        ),
+                        "mutates": False,
+                    },
+                ]
+            )
+        result: dict[str, object] = {
+            "kind": "release_prepare",
+            "version": plan.version,
+            "release": load_release(workspace_root, plan.version).to_dict(),
+            "publication_policy": {"tag_creation": project.config.git_tag_creation},
+            "proposed_released_at": plan.released_at,
+            "git_object_format": str(plan.range_summary["git_object_format"]),
+            "audit": plan.audit.result,
+            "outputs": {
+                "range_json": str(output_dir / "range.json"),
+                "audit_yaml": str(output_dir / "audit.yaml"),
+                "entries_yaml": str(scaffold_path),
+                "audit_decisions_yaml": str(decisions_path),
+                "evidence_manifest": str(evidence_dir / "manifest.json"),
+                "work_dir": str(output_dir),
+            },
+            "next_actions": next_actions,
+        }
+    except BaseException as exc:
+        if output_installed:
+            _restore_preparation_output(output_dir, backup)
+        _restore_preparation_state(
+            state_snapshot,
+            workspace_root=workspace_root,
+            version=plan.version,
+        )
+        if isinstance(exc, (OSError, ledgercore.AtomicWriteError)):
+            raise LaunchError(
+                f"Failed to commit preparation workspace: {exc}",
+                code=CODE_USAGE_ERROR,
+                exit_code=2,
+            ) from exc
+        raise
+    else:
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+        return result
+
+
 def prepare_release(
     workspace_root: Path,
     *,
@@ -1255,270 +1809,43 @@ def prepare_release(
     output_dir: Path,
     refresh: bool = False,
 ) -> dict[str, object]:
-    """Create/update a planned release snapshot and export working artifacts."""
+    """Preflight Git and artifacts before committing a prepared release."""
     workspace_root = workspace_root.expanduser().resolve()
-    project_config = resolve_project_paths(workspace_root).project.config
-    output_dir = Path(output_dir)
-    if not output_dir.is_absolute():
-        output_dir = workspace_root / output_dir
-    # The default project-local work root is version-scoped; explicit output
-    # paths remain compatible with the historical direct-output contract.
-    if output_dir.name == "work" and output_dir.parent.name == "releaseledger":
-        output_dir = output_dir / version
-    output_dir = output_dir.resolve()
-    if output_dir.exists() and any(output_dir.iterdir()) and not refresh:
-        raise LaunchError(
-            f"Preparation workspace is not empty: {output_dir}. Pass --refresh to overwrite it.",
-            code=CODE_CONFLICT,
-            exit_code=2,
-            remediation=["Review or remove the workspace, or rerun with --refresh."],
-        )
-    if released_at is not None:
-        _validate_date(released_at, "--released-at")
+    plan = _plan_release_preparation(
+        workspace_root,
+        version=version,
+        previous_version=previous_version,
+        released_at=released_at,
+        git_base_ref=git_base_ref,
+        git_head_ref=git_head_ref,
+        output_dir=output_dir,
+        refresh=refresh,
+    )
     try:
-        load_release(workspace_root, version)
-        release_exists = True
-    except LaunchError as exc:
-        if exc.code != "NOT_FOUND":
-            raise
-        release_exists = False
-    if not release_exists:
-        create_release(
-            workspace_root,
-            version=version,
-            status="planned",
-            previous_version=previous_version,
-        )
-    else:
-        update_kwargs: dict[str, object] = {"version": version}
-        if previous_version is not None:
-            update_kwargs["previous_version"] = previous_version
-        if len(update_kwargs) > 1:
-            update_release(workspace_root, **update_kwargs)  # type: ignore[arg-type]
-    if git_base_ref is not None or git_head_ref is not None:
-        update_release(
-            workspace_root,
-            version=version,
-            git_base_ref=git_base_ref if git_base_ref is not None else UNSET,
-            git_head_ref=git_head_ref if git_head_ref is not None else UNSET,
-        )
-    release = load_release(workspace_root, version)
-    snapshot = resolve_release_snapshot(workspace_root, release)
-    range_summary = build_git_range_summary(
-        workspace_root,
-        base_ref=snapshot.base_spec,
-        head_ref=snapshot.head_spec,
-    )
-    audit_exists = load_commit_audit_sheet(workspace_root, version) is not None
-    if audit_exists and refresh:
-        audit_result = refresh_commit_audit_sheet(workspace_root, version=version)
-    elif audit_exists:
-        audit_result = {
-            "kind": "audit_reused",
-            "version": version,
-            "refreshed": False,
-        }
-    else:
-        audit_result = create_commit_audit_sheet(workspace_root, version=version)
-    audit_yaml = render_commit_audit_sheet(
-        workspace_root, version=version, format_name="yaml"
-    )
-    assert isinstance(audit_yaml, str)
-    scaffold = generate_git_scaffold_batch(
-        workspace_root,
-        release_version=version,
-        base_ref=snapshot.base_spec,
-        head_ref=snapshot.head_spec,
-    )
-    decisions = render_commit_audit_decisions_template(workspace_root, version=version)
-    evidence_dir = output_dir / "evidence"
-    evidence_result = export_git_evidence(
-        workspace_root,
-        release_version=version,
-        base_ref=snapshot.base_spec,
-        head_ref=snapshot.head_spec,
-        include_merges=resolve_project_paths(
-            workspace_root
-        ).project.config.git_include_merges,
-        output_dir=evidence_dir,
-    )
-    ledgercore.ensure_dir(output_dir)
-    range_path = output_dir / "range.json"
-    audit_path = output_dir / "audit.yaml"
-    scaffold_path = output_dir / "entries.yaml"
-    decisions_path = output_dir / "audit-decisions.yaml"
-    ledgercore.atomic_write_text(
-        range_path,
-        json.dumps(range_summary, indent=2, sort_keys=True) + "\n",
-    )
-    ledgercore.atomic_write_text(audit_path, audit_yaml)
-    ledgercore.atomic_write_text(
-        decisions_path,
-        yaml.safe_dump(decisions, sort_keys=False, default_flow_style=False),
-    )
-    ledgercore.atomic_write_text(
-        scaffold_path,
-        yaml.safe_dump(scaffold, sort_keys=False, default_flow_style=False),
-    )
-    changelog_target = str(
-        resolve_project_paths(workspace_root).config.changelog_output
-    )
-    next_actions: list[dict[str, object]] = [
-        {
-            "code": "inspect_audit_evidence",
-            "command": f"ls {evidence_dir}",
-            "mutates": False,
-        },
-        {
-            "code": "audit_apply_dry_run",
-            "command": (
-                f"releaseledger audit apply {version} --file {decisions_path} --dry-run"
-            ),
-            "mutates": False,
-        },
-        {
-            "code": "audit_apply",
-            "command": f"releaseledger audit apply {version} --file {decisions_path}",
-            "mutates": True,
-            "requires_confirmation": True,
-        },
-        {
-            "code": "audit_validate_evidence",
-            "command": f"releaseledger audit validate {version} --phase evidence --strict",
-            "mutates": False,
-        },
-        {
-            "code": "edit_entries_from_reviewed_behavior",
-            "command": f"edit {scaffold_path}",
-            "mutates": True,
-            "manual_action_required": True,
-            "reason": "Write summaries from reviewed behavior, not commit subjects.",
-        },
-        {
-            "code": "entry_apply_dry_run",
-            "command": (
-                f"releaseledger entry apply {version} --file {scaffold_path} "
-                "--dry-run --strict --guard-commit-subjects"
-            ),
-            "mutates": False,
-        },
-        {
-            "code": "entry_apply",
-            "command": (
-                f"releaseledger entry apply {version} --file {scaffold_path} "
-                "--strict --guard-commit-subjects --sync-audit"
-            ),
-            "mutates": True,
-            "requires_confirmation": True,
-        },
-        {
-            "code": "audit_validate_complete",
-            "command": f"releaseledger audit validate {version} --phase complete --strict",
-            "mutates": False,
-        },
-    ]
-    if released_at:
-        next_actions.extend(
-            [
-                {
-                    "code": "release_check_finalize",
-                    "command": (
-                        f"releaseledger release check {version} --phase finalize "
-                        f"--released-at {released_at} --strict --target-file {changelog_target}"
-                    ),
-                    "mutates": False,
-                },
-                {
-                    "code": "release_finalize",
-                    "command": (
-                        f"releaseledger release finalize {version} "
-                        f"--released-at {released_at}"
-                    ),
-                    "mutates": True,
-                    "requires_confirmation": True,
-                },
-                {
-                    "code": "changelog_build_released",
-                    "command": (
-                        f"releaseledger changelog build {version} --strict "
-                        f"--output {changelog_target}"
-                    ),
-                    "mutates": True,
-                    "requires_confirmation": True,
-                },
-            ]
-        )
-        if project_config.git_tag_creation == "external":
-            next_actions.append(
-                {
-                    "code": "await_external_git_tag",
-                    "instruction": (
-                        "Publish/create the release in the external release system "
-                        f"so it creates Git tag v{version.lstrip('v')}. "
-                        "Do not create the tag locally."
-                    ),
-                    "manual_action_required": True,
-                    "mutates": True,
-                    "requires_confirmation": False,
-                    "suggested_tag": f"v{version.lstrip('v')}",
-                    "reason": (
-                        "git.tag_creation=external assigns Git tag creation to the "
-                        "external publication workflow."
-                    ),
-                }
+        plan.output_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f".{plan.output_dir.name}.stage-", dir=plan.output_dir.parent
             )
-        next_actions.append(
-            {
-                "code": "release_check_published",
-                "command": (
-                    f"releaseledger release check {version} --phase published "
-                    f"--strict --target-file {changelog_target}"
-                ),
-                "mutates": False,
-            }
         )
-    else:
-        next_actions.extend(
-            [
-                {
-                    "code": "release_check_current",
-                    "command": (
-                        f"releaseledger release check {version} --phase current --strict "
-                        f"--target-file {changelog_target}"
-                    ),
-                    "mutates": False,
-                },
-                {
-                    "code": "changelog_build_unreleased_dry_run",
-                    "command": (
-                        f"releaseledger changelog build {version} --dry-run --strict "
-                        f"--unreleased --output {changelog_target}"
-                    ),
-                    "mutates": False,
-                },
-            ]
-        )
-    return {
-        "kind": "release_prepare",
-        "version": version,
-        "release": load_release(workspace_root, version).to_dict(),
-        "publication_policy": {
-            "tag_creation": project_config.git_tag_creation,
-        },
-        "proposed_released_at": released_at,
-        "audit": audit_result,
-        "outputs": {
-            "range_json": str(range_path),
-            "audit_yaml": str(audit_path),
-            "entries_yaml": str(scaffold_path),
-            "audit_decisions_yaml": str(decisions_path),
-            "evidence_manifest": str(
-                evidence_result.get("manifest", evidence_dir / "manifest.json")
-            ),
-            "work_dir": str(output_dir),
-        },
-        "next_actions": next_actions,
-    }
+    except OSError as exc:
+        raise LaunchError(
+            f"Failed to stage preparation workspace: {exc}",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        ) from exc
+    try:
+        try:
+            _stage_release_preparation(workspace_root, plan, stage_dir)
+        except (OSError, ledgercore.AtomicWriteError) as exc:
+            raise LaunchError(
+                f"Failed to stage preparation workspace: {exc}",
+                code=CODE_USAGE_ERROR,
+                exit_code=2,
+            ) from exc
+        return _apply_release_preparation(workspace_root, plan, stage_dir)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _resolve_changelog_target(workspace_root: Path, target_file: Path) -> Path:

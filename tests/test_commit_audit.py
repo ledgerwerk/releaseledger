@@ -128,6 +128,29 @@ class TestAuditDomain:
     def test_validate_sha_lowercases(self) -> None:
         assert validate_sha("A" * 40) == "a" * 40
 
+    def test_validate_sha_accepts_sha256(self) -> None:
+        assert validate_sha("B" * 64) == "b" * 64
+
+    @pytest.mark.parametrize("length", [39, 41, 63, 65])
+    def test_validate_sha_rejects_unsupported_full_lengths(self, length: int) -> None:
+        with pytest.raises(LaunchError):
+            validate_sha("a" * length)
+
+    def test_sha256_audit_sheet_roundtrip(self) -> None:
+        oid = "a" * 64
+        data = audit_sheet_to_dict(_sheet((_row(oid),)))
+        data["git_base_sha"] = "b" * 64
+        data["git_head_sha"] = "c" * 64
+        loaded = audit_sheet_from_dict(data)
+        assert loaded.rows[0].sha == oid
+        assert loaded.rows[0].source_ref == f"git:{oid}"
+
+    def test_audit_sheet_rejects_mixed_object_formats(self) -> None:
+        data = audit_sheet_to_dict(_sheet((_row(SHA_A),)))
+        data["git_head_sha"] = "c" * 64
+        with pytest.raises(LaunchError, match="same Git object format"):
+            audit_sheet_from_dict(data)
+
     def test_normalize_decision_rejects_unknown(self) -> None:
         with pytest.raises(LaunchError):
             normalize_audit_decision("bogus")

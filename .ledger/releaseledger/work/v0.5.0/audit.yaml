@@ -2,14 +2,14 @@ schema_version: 1
 object_type: commit_audit_sheet
 versioning:
   schema_version: 1
-  revision: 3
-release_version: v0.4.12
+  revision: 5
+release_version: v0.5.0
 git_base_ref: v0.4.11
 git_base_sha: 5fa733fb24b115a5c566df0a619928ba10edf2d4
 git_head_ref: HEAD
-git_head_sha: 5e107b15e7df9f27c960d0ee2d50029faa6497ad
-git_range: 5fa733fb24b115a5c566df0a619928ba10edf2d4..5e107b15e7df9f27c960d0ee2d50029faa6497ad
-commit_count: 1
+git_head_sha: 5fd1bec1eaa1656c08b928050649785a628e8eb8
+git_range: 5fa733fb24b115a5c566df0a619928ba10edf2d4..5fd1bec1eaa1656c08b928050649785a628e8eb8
+commit_count: 2
 rows:
   - sha: 5e107b15e7df9f27c960d0ee2d50029faa6497ad
     source_ref: git:5e107b15e7df9f27c960d0ee2d50029faa6497ad
@@ -51,3 +51,30 @@ rows:
     notes:
       Coverage owner is the strict-build audit coverage entry; the reconciliation
       behavior is documented by a separate entry supported by this commit.
+  - sha: 5fd1bec1eaa1656c08b928050649785a628e8eb8
+    source_ref: git:5fd1bec1eaa1656c08b928050649785a628e8eb8
+    short_sha: 5fd1bec
+    changed_paths:
+      - .ledger/releaseledger/data/ledgers/main/events/events.jsonl
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/audit/commit-audit.yaml
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/entries/entry-0001.md
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/entries/entry-0002.md
+      - .ledger/releaseledger/data/ledgers/main/releases/v0.4.12/release.md
+      - .ledger/releaseledger/work/v0.4.12/audit-decisions.yaml
+      - .ledger/releaseledger/work/v0.4.12/audit.yaml
+      - .ledger/releaseledger/work/v0.4.12/entries.yaml
+      - .ledger/releaseledger/work/v0.4.12/evidence/5e107b1.patch
+      - .ledger/releaseledger/work/v0.4.12/evidence/manifest.json
+      - .ledger/releaseledger/work/v0.4.12/range.json
+      - docs/changelog.md
+    stats:
+      files_changed: 12
+      insertions: 878
+      deletions: 0
+    inspected: false
+    inspected_paths: []
+    observed_behavior: ""
+    public_impact: unknown
+    decision: needs_review
+    stale: false
+    evidence_subject: "doc: changelog"

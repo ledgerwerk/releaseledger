@@ -126,6 +126,7 @@ class TestAuditInit:
         payload = _jrun(repo, "audit", "init", "0.2.0")
         assert payload["result_type"] == "commit_audit_sheet_created"
         assert int(payload["result"]["row_count"]) == 2
+        assert payload["result"]["git_object_format"] == "sha1"
         show = _jrun(repo, "audit", "show", "0.2.0", "--format", "json")
         rows = show["result"]["sheet"]["rows"]
         assert all(

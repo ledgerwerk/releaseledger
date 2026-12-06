@@ -36,6 +36,12 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from releaseledger.domain.git_oid import (
+    GIT_OBJECT_FORMAT_LENGTHS,
+    GitObjectFormat,
+    is_full_git_oid,
+    normalize_full_git_oid,
+)
 from releaseledger.domain.release import ReleaseRecord
 from releaseledger.errors import CODE_USAGE_ERROR, LaunchError
 
@@ -47,16 +53,20 @@ __all__ = [
     "GIT_DEFAULT_MAX_DIFF_CHARS",
     "MERGE_POLICIES",
     "GitContributorHistory",
+    "GitRepositoryInfo",
     "GitSourceCandidate",
     "build_git_range_summary",
     "collect_git_candidates",
     "contributor_identity_key",
+    "detect_git_object_format",
     "export_git_evidence",
     "generate_git_scaffold_batch",
     "is_git_worktree",
     "is_root_base_ref",
     "release_snapshot_drift_report",
+    "repository_git_info",
     "resolve_base_sha",
+    "resolve_empty_tree_oid",
     "resolve_git_ref",
     "resolve_release_snapshot",
 ]
@@ -68,21 +78,35 @@ GIT_DEFAULT_MAX_DIFF_CHARS = 12000
 GIT_DEFAULT_MAX_COMMITS = 500
 MERGE_POLICIES = ("never", "always", "nontrivial")
 
-# Empty-tree object SHA: the canonical "start of repository" base for first
-# releases. It is a tree object, not a commit, so it needs special handling.
-EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-ROOT_BASE_REFS = {":root", "ROOT", "EMPTY", EMPTY_TREE_SHA}
+# Legacy SHA-1 empty-tree alias. Kept for API compatibility; internal logic derives
+# the empty-tree object ID from the active repository's object format.
+LEGACY_SHA1_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+EMPTY_TREE_SHA = LEGACY_SHA1_EMPTY_TREE
+ROOT_BASE_SENTINELS = {":root", "ROOT", "EMPTY"}
 
 
-def is_root_base_ref(ref: str) -> bool:
-    """Return True when ``ref`` is a first-release "start of repo" base."""
-    return ref in ROOT_BASE_REFS
+@dataclass(frozen=True, slots=True)
+class GitRepositoryInfo:
+    object_format: GitObjectFormat
+    oid_length: int
+    empty_tree_oid: str
+
+
+def is_root_base_ref(ref: str, workspace_root: Path | None = None) -> bool:
+    """Return whether ref denotes the repository's first-release root."""
+    if ref in ROOT_BASE_SENTINELS or ref == LEGACY_SHA1_EMPTY_TREE:
+        return True
+    return (
+        workspace_root is not None
+        and is_full_git_oid(ref)
+        and ref.lower() == resolve_empty_tree_oid(workspace_root)
+    )
 
 
 def resolve_base_sha(workspace_root: Path, base_ref: str) -> str:
-    """Resolve a base ref to a SHA, mapping the root sentinel to the empty tree."""
-    if is_root_base_ref(base_ref):
-        return EMPTY_TREE_SHA
+    """Resolve a base ref, mapping root aliases to this repository's empty tree."""
+    if is_root_base_ref(base_ref, workspace_root):
+        return resolve_empty_tree_oid(workspace_root)
     return resolve_git_ref(workspace_root, base_ref)
 
 
@@ -378,12 +402,15 @@ class ReleaseSnapshot:
 # --------------------------------------------------------------------------
 
 
-def _run_git(workspace_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    """Run a git command capturing text output (never raises CalledProcessError)."""
+def _run_git(
+    workspace_root: Path, args: list[str], *, input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run git with captured text output (never raises CalledProcessError)."""
     return subprocess.run(
         ["git", "-C", str(workspace_root), *args],
         check=False,
         text=True,
+        input=input_text,
         capture_output=True,
     )
 
@@ -460,12 +487,8 @@ def is_git_worktree(workspace_root: Path) -> bool:
     return result.stdout.strip().lower() == "true"
 
 
-def resolve_git_ref(workspace_root: Path, ref: str) -> str:
-    """Return the full 40-char commit SHA for ``ref``.
-
-    Raises :class:`LaunchError` with remediation when git is missing, the
-    workspace is not a worktree, or ``ref`` cannot be resolved to a commit.
-    """
+def detect_git_object_format(workspace_root: Path) -> GitObjectFormat:
+    """Return the repository's storage object format or raise an actionable error."""
     _check_git_installed()
     if not is_git_worktree(workspace_root):
         raise LaunchError(
@@ -474,6 +497,71 @@ def resolve_git_ref(workspace_root: Path, ref: str) -> str:
             exit_code=2,
             remediation=["Run releaseledger inside a git worktree."],
         )
+    result = _run_git(workspace_root, ["rev-parse", "--show-object-format=storage"])
+    _require_git_available(result, what="git rev-parse --show-object-format=storage")
+    object_format = result.stdout.strip().lower()
+    if object_format not in GIT_OBJECT_FORMAT_LENGTHS:
+        raise LaunchError(
+            f"Unsupported Git object format {object_format!r}. "
+            "Releaseledger supports Git SHA-1 and SHA-256 repositories.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        )
+    return object_format
+
+
+def _resolve_empty_tree_oid(
+    workspace_root: Path, object_format: GitObjectFormat
+) -> str:
+    result = _run_git(
+        workspace_root, ["hash-object", "-t", "tree", "--stdin"], input_text=""
+    )
+    _require_git_available(result, what="git hash-object -t tree --stdin")
+    raw_oid = result.stdout.strip()
+    expected_length = GIT_OBJECT_FORMAT_LENGTHS[object_format]
+    try:
+        oid = normalize_full_git_oid(raw_oid)
+    except LaunchError as exc:
+        raise LaunchError(
+            f"Git returned an invalid {object_format} empty-tree object ID: "
+            f"expected {expected_length} hexadecimal characters, got {raw_oid!r}.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        ) from exc
+    if len(oid) != expected_length:
+        raise LaunchError(
+            f"Git returned an invalid {object_format} empty-tree object ID: "
+            f"expected {expected_length} hexadecimal characters, got {len(oid)}.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        )
+    return oid
+
+
+def resolve_empty_tree_oid(workspace_root: Path) -> str:
+    """Derive the repository-format-specific empty-tree OID without writing it."""
+    object_format = detect_git_object_format(workspace_root)
+    return _resolve_empty_tree_oid(workspace_root, object_format)
+
+
+def repository_git_info(workspace_root: Path) -> GitRepositoryInfo:
+    """Return supported repository object-format and empty-tree information."""
+    object_format = detect_git_object_format(workspace_root)
+    return GitRepositoryInfo(
+        object_format=object_format,
+        oid_length=GIT_OBJECT_FORMAT_LENGTHS[object_format],
+        empty_tree_oid=_resolve_empty_tree_oid(workspace_root, object_format),
+    )
+
+
+def resolve_git_ref(workspace_root: Path, ref: str) -> str:
+    """Return the full Git commit object ID for ``ref``.
+
+    Raises :class:`LaunchError` when Git is missing, the workspace is not a
+    worktree, the object format is unsupported, or ``ref`` cannot resolve to a
+    commit object of the repository's expected ID length.
+    """
+    object_format = detect_git_object_format(workspace_root)
     result = _run_git(workspace_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
     if result.returncode != 0:
         raise LaunchError(
@@ -484,14 +572,27 @@ def resolve_git_ref(workspace_root: Path, ref: str) -> str:
                 f"Check the ref with `git rev-parse --verify {ref}^{{commit}}`.",
             ],
         )
-    sha = result.stdout.strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+    raw_oid = result.stdout.strip()
+    expected_length = GIT_OBJECT_FORMAT_LENGTHS[object_format]
+    try:
+        oid = normalize_full_git_oid(raw_oid)
+    except LaunchError as exc:
         raise LaunchError(
-            f"Resolved ref {ref!r} is not a 40-char commit SHA: {sha!r}",
+            f"Resolved ref {ref!r} returned an invalid {object_format} commit "
+            f"object ID: expected {expected_length} hexadecimal characters, "
+            f"got {raw_oid!r}.",
+            code=CODE_USAGE_ERROR,
+            exit_code=2,
+        ) from exc
+    if len(oid) != expected_length:
+        raise LaunchError(
+            f"Resolved ref {ref!r} returned an invalid {object_format} commit "
+            f"object ID: expected {expected_length} hexadecimal characters, "
+            f"got {len(oid)}.",
             code=CODE_USAGE_ERROR,
             exit_code=2,
         )
-    return sha
+    return oid
 
 
 def _collect_history_handles(
@@ -527,11 +628,11 @@ def collect_contributor_history(
     used for first-contribution claims when ``complete`` is false.
     """
     _check_git_installed()
-    if is_root_base_ref(through_ref):
+    if is_root_base_ref(through_ref, workspace_root):
         return GitContributorHistory(
             handles=(),
             complete=True,
-            through_sha=EMPTY_TREE_SHA,
+            through_sha=resolve_empty_tree_oid(workspace_root),
             basis="git_ancestry",
         )
     through_sha = resolve_git_ref(workspace_root, through_ref)
@@ -622,8 +723,8 @@ def collect_git_candidates(
         )
     if require_clean_worktree:
         _require_clean(workspace_root)
-    if is_root_base_ref(base_ref):
-        base_sha = EMPTY_TREE_SHA
+    if is_root_base_ref(base_ref, workspace_root):
+        base_sha = resolve_empty_tree_oid(workspace_root)
         head_sha = resolve_git_ref(workspace_root, head_ref)
         rev_list_args = ["rev-list", "--reverse", "--topo-order", head_sha]
     else:
@@ -792,7 +893,7 @@ def _build_candidate(
     diff_excerpt = _diff_excerpt(workspace_root, sha, max_diff_chars)
     return GitSourceCandidate(
         sha=sha,
-        short_sha=sha[:7],
+        short_sha=meta.short_sha,
         source_ref=f"git:{sha}",
         subject=meta.subject,
         body=meta.body,
@@ -990,8 +1091,8 @@ def build_git_range_summary(
     """
     _check_git_installed()
     head_sha = resolve_git_ref(workspace_root, head_ref)
-    if is_root_base_ref(base_ref):
-        base_sha = EMPTY_TREE_SHA
+    if is_root_base_ref(base_ref, workspace_root):
+        base_sha = resolve_empty_tree_oid(workspace_root)
         rev_list_args = ["rev-list", "--reverse", "--topo-order", head_sha]
     else:
         base_sha = resolve_git_ref(workspace_root, base_ref)
@@ -1031,7 +1132,7 @@ def build_git_range_summary(
         "head_sha": head_sha,
         "range": (
             f":root..{head_sha}"
-            if is_root_base_ref(base_ref)
+            if is_root_base_ref(base_ref, workspace_root)
             else f"{base_sha}..{head_sha}"
         ),
         "commit_count": len(all_shas),
@@ -1040,6 +1141,7 @@ def build_git_range_summary(
             merge_count if include_merges in ("never", "nontrivial") else 0
         ),
         "candidate_count": len(candidates),
+        "git_object_format": detect_git_object_format(workspace_root),
         "include_merges": include_merges,
     }
 
@@ -1087,6 +1189,7 @@ def generate_git_scaffold_batch(
         "git_base_sha": base_sha,
         "git_head_ref": head_ref,
         "git_head_sha": head_sha,
+        "git_object_format": detect_git_object_format(workspace_root),
         "include_merges": include_merges,
         "entries": entries,
     }
@@ -1128,7 +1231,7 @@ def export_git_evidence(
         )
         _require_git_available(result, what=f"git show {candidate.sha}")
         patch_text = result.stdout
-        patch_name = f"{candidate.short_sha}.patch"
+        patch_name = f"{candidate.sha}.patch"
         patch_path = output_dir / patch_name
         patch_path.write_text(patch_text, encoding="utf-8")
         patch_hash = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
@@ -1152,6 +1255,7 @@ def export_git_evidence(
         "git_base_sha": base_sha,
         "git_head_ref": head_ref,
         "git_head_sha": head_sha,
+        "git_object_format": detect_git_object_format(workspace_root),
         "include_merges": include_merges,
         "candidate_count": len(manifest_candidates),
         "candidates": manifest_candidates,
@@ -1165,6 +1269,7 @@ def export_git_evidence(
         "release_version": release_version,
         "output_dir": str(output_dir),
         "manifest": str(manifest_path),
+        "git_object_format": detect_git_object_format(workspace_root),
         "candidate_count": len(manifest_candidates),
     }
 

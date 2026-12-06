@@ -7,7 +7,7 @@ section: cross_cutting_concepts
 title: Cross-cutting Concepts
 order: 80
 status: accepted
-version: 2
+version: 3
 body_format: markdown
 ---
 
@@ -37,14 +37,18 @@ This prevents lost-update conflicts in concurrent-edit scenarios.
 
 Source references are classified into two families:
 
-| Family               | Examples                         | Coverable | Use as source_refs |
-| -------------------- | -------------------------------- | --------- | ------------------ |
-| **Git commit**       | `git:a1b2c3d` (7-40 hex)         | ✅ Yes    | ✅ Yes             |
-| **Global ref**       | `tl:task-0006`, `github:pr-0042` | ✅ Yes    | ✅ Yes             |
-| **Git range marker** | `git-range:v0.1.0..HEAD`         | ❌ No     | ❌ No              |
-| **Git symbolic**     | `git:HEAD`, `git:main`           | ❌ No     | ❌ No              |
+| Family               | Examples                                                                           | Coverable | Use as source_refs |
+| -------------------- | ---------------------------------------------------------------------------------- | --------- | ------------------ |
+| **Git commit**       | `git:<hex-object-id>` (40 hex SHA-1 or 64 hex SHA-256; abbreviated input accepted) | ✅ Yes    | ✅ Yes             |
+| **Global ref**       | `tl:task-0006`, `github:pr-0042`                                                   | ✅ Yes    | ✅ Yes             |
+| **Git range marker** | `git-range:v0.1.0..HEAD`                                                           | ❌ No     | ❌ No              |
+| **Git symbolic**     | `git:HEAD`, `git:main`                                                             | ❌ No     | ❌ No              |
 
 Range markers are valid only as `boundary_ref` metadata on releases.
+Git-derived source refs use full lowercase object IDs from the repository's active
+format. Abbreviated refs remain accepted for compatibility, but machine consumers
+should read `git_object_format` rather than assume 40-character IDs. Existing
+0.4.x SHA-1 records and schema versions need no rewrite.
 
 ## 4. Entry Kind Vocabulary
 

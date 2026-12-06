@@ -1,0 +1,55 @@
+{
+  "candidate_count": 2,
+  "candidates": [
+    {
+      "additions": 352,
+      "deletions": 27,
+      "patch_file": "5e107b15e7df9f27c960d0ee2d50029faa6497ad.patch",
+      "patch_sha256": "96a3a40f6fc6255302e4907928ae1bdb3405d6bdf248f6e692041341ab23dd5e",
+      "paths": [
+        "releaseledger/services/audit.py",
+        "releaseledger/services/changelog_build.py",
+        "releaseledger/services/releases.py",
+        "releaseledger/services/review.py",
+        "tests/test_changelog_full_build.py",
+        "tests/test_commit_audit.py",
+        "tests/test_release_reconcile.py"
+      ],
+      "sha": "5e107b15e7df9f27c960d0ee2d50029faa6497ad",
+      "short_sha": "5e107b1",
+      "source_ref": "git:5e107b15e7df9f27c960d0ee2d50029faa6497ad"
+    },
+    {
+      "additions": 878,
+      "deletions": 0,
+      "patch_file": "5fd1bec1eaa1656c08b928050649785a628e8eb8.patch",
+      "patch_sha256": "0f0e848334b9363bff4110dc8627dd0366f78413e8ef5527949a42146edf4ef1",
+      "paths": [
+        ".ledger/releaseledger/data/ledgers/main/events/events.jsonl",
+        ".ledger/releaseledger/data/ledgers/main/releases/v0.4.12/audit/commit-audit.yaml",
+        ".ledger/releaseledger/data/ledgers/main/releases/v0.4.12/entries/entry-0001.md",
+        ".ledger/releaseledger/data/ledgers/main/releases/v0.4.12/entries/entry-0002.md",
+        ".ledger/releaseledger/data/ledgers/main/releases/v0.4.12/release.md",
+        ".ledger/releaseledger/work/v0.4.12/audit-decisions.yaml",
+        ".ledger/releaseledger/work/v0.4.12/audit.yaml",
+        ".ledger/releaseledger/work/v0.4.12/entries.yaml",
+        ".ledger/releaseledger/work/v0.4.12/evidence/5e107b1.patch",
+        ".ledger/releaseledger/work/v0.4.12/evidence/manifest.json",
+        ".ledger/releaseledger/work/v0.4.12/range.json",
+        "docs/changelog.md"
+      ],
+      "sha": "5fd1bec1eaa1656c08b928050649785a628e8eb8",
+      "short_sha": "5fd1bec",
+      "source_ref": "git:5fd1bec1eaa1656c08b928050649785a628e8eb8"
+    }
+  ],
+  "git_base_ref": "5fa733fb24b115a5c566df0a619928ba10edf2d4",
+  "git_base_sha": "5fa733fb24b115a5c566df0a619928ba10edf2d4",
+  "git_head_ref": "5fd1bec1eaa1656c08b928050649785a628e8eb8",
+  "git_head_sha": "5fd1bec1eaa1656c08b928050649785a628e8eb8",
+  "git_object_format": "sha1",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "v0.5.0",
+  "schema_version": 1
+}

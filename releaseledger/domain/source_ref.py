@@ -1,11 +1,15 @@
 """Source-reference normalization for git-first releaseledger.
 
-Releaseledger is git-first: a ``git:<sha>`` commit ref is a first-class coverable
-source ref, on equal footing with ledgercore global refs (``tl:task-0006``,
-``github:pr-0042``). Taskledger and other global refs remain valid provenance and
-keep their existing canonicalization. Git *symbolic* refs (``git:HEAD``,
-``git:main``, ``git-range:*``, ``git-tag:*``, ``git-branch:*``) are range markers,
-not coverable change identities, and are rejected as ``source_refs``.
+Releaseledger is git-first. A ``git:<hex-object-id>`` commit ref is a first-class
+coverable source ref, on equal footing with ledgercore global refs
+(``tl:task-0006``, ``github:pr-0042``). Git-derived refs use full object IDs from
+the repository's active format: 40 hexadecimal characters for SHA-1 or 64 for
+SHA-256. Abbreviated hexadecimal refs remain accepted for legacy and
+interoperability input, but are not emitted as canonical Git evidence.
+Taskledger and other global refs remain valid provenance and keep their existing
+canonicalization. Git *symbolic* refs (``git:HEAD``, ``git:main``,
+``git-range:*``, ``git-tag:*``, ``git-branch:*``) are range markers, not coverable
+change identities, and are rejected as ``source_refs``.
 
 This module is the single routing point for source-ref validation so the four
 historical ``ledgercore.parse_global_ref`` call sites stay consistent.
@@ -17,6 +21,7 @@ import re
 
 import ledgercore
 
+from releaseledger.domain.git_oid import is_git_oid_token
 from releaseledger.errors import CODE_VALIDATION_ERROR, LaunchError
 
 __all__ = [
@@ -31,11 +36,11 @@ __all__ = [
 ]
 
 
-# A coverable git commit source ref: ``git:<7-to-40 hex>``.
-# We store the canonical lowercase spelling. releaseledger prefers the full
-# 40-char SHA when it creates the ref (see services/git_sources.py), but existing
-# abbreviated SHAs (>= 7 hex) are accepted for interoperability.
-GIT_COMMIT_REF_RE = re.compile(r"^git:[0-9a-fA-F]{7,40}$")
+# Coverable input accepts abbreviated or full hexadecimal Git object IDs
+# (7 to 64 hex). Git-derived refs use full IDs: 40 hex for SHA-1, 64 for SHA-256.
+# Abbreviated refs remain accepted for legacy/interoperability input.
+
+GIT_COMMIT_REF_RE = re.compile(r"^git:[0-9a-fA-F]{7,64}$")
 
 # Git range/marker metadata prefixes. These are useful as release range metadata
 # (e.g. ``boundary_ref = git-range:v0.1.0..HEAD``) but are NOT coverable change
@@ -49,8 +54,8 @@ class GitSourceRefError(LaunchError):
 
 
 def is_git_commit_ref(ref: str) -> bool:
-    """Return True when ``ref`` is a coverable ``git:<7..40 hex>`` commit ref."""
-    return isinstance(ref, str) and GIT_COMMIT_REF_RE.match(ref) is not None
+    """Return True for a coverable Git ref with 7 to 64 hexadecimal digits."""
+    return isinstance(ref, str) and ref.startswith("git:") and is_git_oid_token(ref[4:])
 
 
 def is_git_symbolic_or_range_ref(ref: str) -> bool:
@@ -58,15 +63,15 @@ def is_git_symbolic_or_range_ref(ref: str) -> bool:
 
     Covers ``git-range:*``, ``git-tag:*``, ``git-branch:*`` and symbolic
     ``git:<name>`` refs such as ``git:HEAD``, ``git:main``, ``git:v1.0.0``
-    (any ``git:<token>`` that is not a hex commit SHA).
+    (any ``git:<token>`` that is not a hexadecimal object ID).
     """
     if not isinstance(ref, str) or not ref.startswith("git"):
         return False
     for prefix in GIT_RANGE_PREFIXES:
         if ref.startswith(prefix):
             return True
-    # git:<name> where <name> is not a hex SHA. ``git:HEAD`` is the canonical
-    # example; ``git:main``/``git:v1.0.0`` are the same family.
+    # git:<name> where <name> is not a hexadecimal object ID.
+    # ``git:HEAD`` is canonical; ``git:main``/``git:v1.0.0`` are the same family.
     return bool(ref.startswith("git:") and not is_git_commit_ref(ref))
 
 
@@ -76,7 +81,7 @@ def normalize_source_ref(raw: str) -> str:
     Accepted:
         - existing ledgercore global refs: ``tl:task-0006``, ``github:pr-42``
           (canonicalized by ``ledgercore.parse_global_ref``; width-padded etc.).
-        - git commit refs: ``git:<7-to-40 hex>``, returned lowercase.
+        - git commit refs: ``git:<hex-object-id-or-prefix>``, returned lowercase.
 
     Rejected (raises :class:`LaunchError`):
         - git symbolic refs: ``git:HEAD``, ``git:main``, ``git:v1.0.0``
@@ -103,11 +108,12 @@ def normalize_source_ref(raw: str) -> str:
         kind = "symbolic ref" if value.startswith("git:") else "range marker"
         raise LaunchError(
             f"Git {kind} {value!r} is not a coverable source ref. "
-            "Use a commit SHA like 'git:<sha>' or a global ref like 'tl:task-0006'.",
+            "Use a commit object ID like 'git:<hex-object-id>' or a global ref "
+            "like 'tl:task-0006'.",
             code=CODE_VALIDATION_ERROR,
             exit_code=2,
             remediation=[
-                "Resolve the ref to a full SHA with `git rev-parse <ref>`.",
+                "Resolve the ref to a full Git object ID with `git rev-parse <ref>`.",
                 (
                     "Store range metadata in release git_base_ref/git_head_ref, "
                     "not in source_refs."
@@ -144,10 +150,10 @@ def is_coverable_boundary_ref(ref: str | None) -> bool:
         - ``git-range:*``, ``git-tag:*``, ``git-branch:*``
         - ``git:HEAD`` and any symbolic ``git:<name>``
 
-    A plain ``git:<sha>`` is coverable when explicitly stored in ``source_refs``,
-    but it is not a default boundary marker, so a ``boundary_ref`` of
-    ``git:<sha>`` is still classified here as coverable (it is a concrete commit
-    identity). ``None`` and empty strings are non-coverable.
+    A plain ``git:<hex-object-id>`` is coverable when explicitly stored in
+    ``source_refs``, but it is not a default boundary marker. A ``boundary_ref`` of
+    ``git:<hex-object-id>`` is still classified here as coverable because it
+    identifies one concrete commit. ``None`` and empty strings are non-coverable.
     """
     if not isinstance(ref, str) or not ref.strip():
         return False
@@ -157,6 +163,6 @@ def is_coverable_boundary_ref(ref: str | None) -> bool:
         if value == prefix or value.startswith(prefix):
             return False
     # git-range:/git-tag:/git-branch: already handled above. Any remaining
-    # git:* value is either a commit SHA (coverable) or a symbolic ref. A
-    # symbolic ref as a boundary is a range marker -> non-coverable.
+    # git:* values identify a commit object or a symbolic ref. A symbolic ref as a
+    # boundary is a range marker and is therefore non-coverable.
     return not value.startswith("git:") or is_git_commit_ref(value)
